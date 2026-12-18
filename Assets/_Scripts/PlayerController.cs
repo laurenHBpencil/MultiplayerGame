@@ -1,113 +1,179 @@
-using System;
 using UnityEngine;
 using Unity.Netcode;
 using TMPro;
 
 public class PlayerController : NetworkBehaviour
 {
-    [SerializeField] private float speed = 3f;
-    private Camera _mainCamera;
-    private Vector3 _mouseInput = Vector3.zero;
-    private int score;
+    [SerializeField] private float speed = 5f;
+
+    private NetworkVariable<int> score = new NetworkVariable<int>(
+        0,
+        NetworkVariableReadPermission.Everyone,
+        NetworkVariableWritePermission.Server);
+
     private TextMeshProUGUI scoreText;
+    private Rigidbody2D playerBody;
+    private Camera mainCamera;
+    private bool announcedWin;
 
-
-    private void Initialize()
-    {
-        _mainCamera = Camera.main;
-    }
+    public int BiscuitCount => score.Value;
 
     public override void OnNetworkSpawn()
     {
         base.OnNetworkSpawn();
-        Initialize();
-        if (IsOwner)
+
+        playerBody = GetComponent<Rigidbody2D>();
+        if (playerBody != null)
         {
-            GameObject scoreTextObject = GameObject.Find("ScoreText");
-            if (scoreTextObject != null)
+            playerBody.bodyType = RigidbodyType2D.Kinematic;
+            playerBody.gravityScale = 0f;
+            playerBody.velocity = Vector2.zero;
+            playerBody.angularVelocity = 0f;
+        }
+
+        ApplyPlayerColor();
+        score.OnValueChanged += OnScoreChanged;
+
+        if (!IsOwner)
+            return;
+
+        mainCamera = Camera.main;
+        GameObject scoreTextObject = GameObject.Find("ScoreText");
+        if (scoreTextObject != null)
+        {
+            scoreText = scoreTextObject.GetComponent<TextMeshProUGUI>();
+            RectTransform rect = scoreTextObject.GetComponent<RectTransform>();
+            if (rect != null)
             {
-                scoreText = scoreTextObject.GetComponent<TextMeshProUGUI>();
+                rect.anchorMin = new Vector2(0f, 1f);
+                rect.anchorMax = new Vector2(0f, 1f);
+                rect.pivot = new Vector2(0f, 1f);
+                rect.anchoredPosition = new Vector2(40f, -20f);
+                rect.sizeDelta = new Vector2(260f, 60f);
             }
         }
 
+        OnScoreChanged(0, score.Value);
     }
 
-    private void Start()
+    public override void OnNetworkDespawn()
     {
-        // Initialize the main camera
-        if (IsLocalPlayer) // Ensure this runs only on the local client
-        {
-            _mainCamera = Camera.main;
-            if (_mainCamera == null)
-            {
-                Debug.LogError("Main Camera not found. Please assign a Camera to the scene.");
-            }
-        }
+        score.OnValueChanged -= OnScoreChanged;
+        base.OnNetworkDespawn();
     }
 
     private void Update()
     {
-        if (IsOwner && scoreText != null)
+        if (!IsOwner || !IsSpawned || announcedWin)
+            return;
+
+        if (FoodSpawner.Instance != null && FoodSpawner.Instance.GameOver.Value)
+            return;
+
+        Vector3 move = Vector3.zero;
+
+        float x = Input.GetAxisRaw("Horizontal");
+        float y = Input.GetAxisRaw("Vertical");
+        Vector3 keyboardMove = new Vector3(x, y, 0f);
+        if (keyboardMove.sqrMagnitude > 0f)
         {
-            scoreText.text = $"Score: {score}";
+            move = keyboardMove.normalized;
         }
-        // Check if the player is the owner or the script by using useing isOwner, Ensure the application is focused and the player is local
-        if (!IsOwner || !Application.isFocused || _mainCamera == null) return;
-
-        // Get mouse input
-        Vector3 mouseInput = Input.mousePosition;
-        mouseInput.z = _mainCamera.nearClipPlane;
-
-        // Convert mouse position to world coordinates
-        Vector3 mouseWorldCoordinates = _mainCamera.ScreenToWorldPoint(mouseInput);
-
-        // Move towards the mouse position
-        transform.position = Vector3.MoveTowards(
-            current: transform.position,
-            target: mouseWorldCoordinates,
-            maxDistanceDelta: Time.deltaTime * speed
-        );
-
-        // Rotate towards the mouse position
-        if (mouseWorldCoordinates != transform.position)
+        else if (mainCamera != null)
         {
-            Vector3 targetDirection = mouseWorldCoordinates - transform.position;
-            targetDirection.z = 0f;
-            transform.up = targetDirection;
+            Vector3 mouseWorld = mainCamera.ScreenToWorldPoint(Input.mousePosition);
+            mouseWorld.z = 0f;
+            Vector3 toMouse = mouseWorld - transform.position;
+            if (toMouse.sqrMagnitude > 0.01f)
+                move = toMouse.normalized;
         }
+
+        if (move.sqrMagnitude == 0f)
+            return;
+
+        Vector3 nextPosition = transform.position + move * speed * Time.deltaTime;
+        transform.position = nextPosition;
+        transform.up = move;
+
+        if (playerBody != null)
+            playerBody.position = nextPosition;
     }
 
     private void OnTriggerEnter2D(Collider2D other)
     {
-        if (!IsSpawned || !IsOwner || !other.CompareTag("Food"))
+        if (!IsSpawned || !IsOwner || announcedWin || !other.CompareTag("Food"))
             return;
 
-        if (other.TryGetComponent<NetworkObject>(out var food) && food.IsSpawned)
-        {
+        if (FoodSpawner.Instance != null && FoodSpawner.Instance.GameOver.Value)
+            return;
+
+        if (other.TryGetComponent<NetworkObject>(out NetworkObject food) && food.IsSpawned)
             CollectFoodServerRpc(food.NetworkObjectId);
-        }
     }
 
     [ServerRpc]
     private void CollectFoodServerRpc(ulong foodId)
     {
-        if (NetworkManager.SpawnManager.SpawnedObjects.TryGetValue(foodId, out var food)
-            && food.CompareTag("Food"))
-        {
-            food.Despawn();
-            UpdateScoreClientRpc();
-        }
-    }
-    [ClientRpc]
-    private void UpdateScoreClientRpc()
-    {
-        if (!IsOwner)
+        if (FoodSpawner.Instance != null && FoodSpawner.Instance.GameOver.Value)
             return;
-        score++;
-        if (scoreText != null)
+
+        if (!NetworkManager.SpawnManager.SpawnedObjects.TryGetValue(foodId, out NetworkObject food)
+            || !food.CompareTag("Food"))
+            return;
+
+        food.Despawn();
+        score.Value++;
+        FoodSpawner.Instance?.SpawnFood();
+    }
+
+    public void ShowTimedResult(ulong winnerClientId, bool isTie)
+    {
+        announcedWin = true;
+
+        if (IsOwner)
         {
-            scoreText.text = $"Score: {score}";
+            if (scoreText == null)
+            {
+                GameObject scoreTextObject = GameObject.Find("ScoreText");
+                if (scoreTextObject != null)
+                    scoreText = scoreTextObject.GetComponent<TextMeshProUGUI>();
+            }
+
+            if (scoreText != null)
+            {
+                if (isTie)
+                    scoreText.text = "Draw";
+                else
+                    scoreText.text = OwnerClientId == winnerClientId ? "You win" : "Opponent wins";
+            }
+        }
+
+        if (StartNetwork.Instance != null)
+            StartNetwork.Instance.ShowRestart();
+    }
+
+    private void OnScoreChanged(int previous, int current)
+    {
+        if (!IsOwner || scoreText == null || announcedWin)
+            return;
+
+        if (FoodSpawner.Instance != null && FoodSpawner.Instance.GameOver.Value)
+            return;
+
+        scoreText.text = $"Biscuits: {current}";
+    }
+
+    private void ApplyPlayerColor()
+    {
+        Color color = OwnerClientId % 2 == 0
+            ? new Color(0.2f, 0.55f, 1f, 1f)
+            : new Color(1f, 0.45f, 0.1f, 1f);
+
+        SpriteRenderer[] renderers = GetComponentsInChildren<SpriteRenderer>(true);
+        foreach (SpriteRenderer spriteRenderer in renderers)
+        {
+            Color current = spriteRenderer.color;
+            spriteRenderer.color = new Color(color.r, color.g, color.b, current.a);
         }
     }
 }
-
